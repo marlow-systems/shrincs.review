@@ -7,7 +7,7 @@ import type { Ctx } from "./context.ts";
 import { deleteControl, getControl, setControl } from "./controls.ts";
 import { all, get, run, tx } from "./db.ts";
 import { releaseOnClose } from "./internal.ts";
-import { inGrace, leasePublic, leaseRow, linkSubmission, type LeaseRow } from "./leases.ts";
+import { LEASE_SELECTIONS, inGrace, leasePublic, leaseRow, linkSubmission, reviewDebt, type LeaseRow } from "./leases.ts";
 import { standing } from "./onboarding.ts";
 import { effectiveTier, isBadge, isMaintainer, limits, personRow, publicImplementer, refreshTier, requirePerson, syncException, throughput, tierException } from "./people.ts";
 import { closedAsDecided, importRepo, recordReviewHistory, retiredAsAnswered, settleAnswered } from "./tasks.ts";
@@ -81,6 +81,8 @@ export function me(ctx: Ctx, person: number, requestId = "system"): Record<strin
     tier_inputs: parseJson(p.tier_inputs, {}),
     probation: p.probation_started !== null,
     limits: limits(ctx, p),
+    lease_selections: LEASE_SELECTIONS,
+    review_debt: reviewDebt(ctx, p),
     counters: {
       active_leases: count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'active'", p.id),
       non_submitted_releases_24h: count("SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", p.id, since),

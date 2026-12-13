@@ -86,6 +86,23 @@ Internal (HMAC): `POST /internal/events` (`pr.opened|pr.synchronized|pr.closed|p
 
 Errors: `{error, reason?, retry_after?}` (ADR 4001). Design choices: ADRs 4001–4006.
 
+### Optional lease selection
+
+Check `GET /me` for `lease_selections` before sending a top-level `selection` beside `agent`. Older servers
+may ignore unknown fields and assign unrelated work. Omit the field for the usual dispatch order.
+`review_debt` is the outstanding count before the temporary waiver for scarce review slots.
+
+- `POST /leases/next` with `"selection": "review"` requests an assigned review. The dispatcher still chooses
+  the subject and checks independence. Named review claims remain unavailable.
+- `POST /leases/next` or `POST /leases/claim` with `"selection": "untouched-lead"` requires an unflagged
+  lead-research task with no lease history and no imported answer. Even released or expired leases count.
+  A task can be open while someone holds another slot or has already submitted an answer.
+
+Both options keep the usual eligibility and review debt rules. A filtered next request returns `no-work`
+if nothing qualifies. A named claim that loses its first slot while other slots remain returns `task-not-open`.
+The server rechecks selection when issuing the lease. Later ordinary claims can still use additional slots.
+Check prior work separately for unlinked PRs and answers filed under different task IDs.
+
 ## Seams
 
 - Ledger amounts come from the outcome engine via `ledger.post` events (no checker points function yet).

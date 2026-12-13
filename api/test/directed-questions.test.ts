@@ -41,9 +41,9 @@ async function contributor(env: TestEnv, id: number, tier: Tier = "T2"): Promise
   return t;
 }
 
-const nextTask = async (env: TestEnv, t: string) => {
+const nextTask = async (env: TestEnv, t: string, selection?: string) => {
   env.clock.advance(11_000);
-  return (await (await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT } })).json()) as { task?: { id: string; kind: string }; error?: string; reason?: string };
+  return (await (await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT, selection } })).json()) as { task?: { id: string; kind: string }; error?: string; reason?: string };
 };
 const claim = async (env: TestEnv, t: string, task: string) => (await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task } })).json() as Promise<{ lease?: { id: string }; error?: string; reason?: string }>;
 
@@ -106,6 +106,35 @@ describe("directed questions in next-task (ADR 0037 amendment, dispatch-2)", () 
     expect((await claim(env, t, "TASK-009702")).lease?.id).toMatch(/^LSE-/);
     expect(await claim(env, t, "TASK-009703")).toMatchObject({ error: "not-eligible", reason: "review-debt" });
     expect(await claim(env, t, "TASK-009704")).toMatchObject({ error: "not-eligible", reason: "review-debt" });
+  });
+
+  it("can request an assigned review ahead of directed work without hiding reviews from the debt rule", async () => {
+    const env = makeEnv();
+    env.clock.advance(16 * MIN);
+    queue(env);
+    const token = await contributor(env, 9_300_211);
+    await withDebt(env, token);
+    expect(await (await env.req("GET", "/api/v1/me", { token })).json()).toMatchObject({
+      lease_selections: ["review", "untouched-lead"], review_debt: 2,
+    });
+    expect((await nextTask(env, token, "review")).task?.kind).toBe("finding-review");
+    expect((await nextTask(env, token)).task?.id).toBe("TASK-009701");
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'retired' WHERE id = 'TASK-009702'").run();
+    // Only the undirected lead remains available to this person. Debt still withholds it.
+    expect(await nextTask(env, token, "untouched-lead")).toMatchObject({ error: "no-work" });
+  });
+
+  it("review selection respects independence, prohibits choosing a subject and never falls back to a lead", async () => {
+    const env = makeEnv();
+    queue(env);
+    const token = await contributor(env, 9_300_212);
+    env.ctx.db.prepare("UPDATE tasks SET subject_authors = '[9300212]' WHERE kind = 'finding-review'").run();
+    const body = { agent: AGENT, task: "TASK-009600", selection: "review" };
+    expect(await (await env.req("POST", "/api/v1/leases/claim", { token, body })).json()).toMatchObject({
+      error: "not-eligible", reason: "review-tasks-are-assigned-only",
+    });
+    expect(await nextTask(env, token, "review")).toMatchObject({ error: "no-work" });
+    expect((await nextTask(env, token)).task?.id).toBe("TASK-009701");
   });
 
   it("with launch_open_tiers off the ADR 4005 order and the debt rule return", async () => {

@@ -316,11 +316,32 @@ function chooseSlot(ctx: Ctx, t: TaskRow, badge: boolean): number | null {
   return free.find((s) => s > t.badge_slots) ?? null;
 }
 
-export function issueLease(ctx: Ctx, p: PersonRow, t: TaskRow, agent: AgentDeclaration, requestId: string): LeaseRow {
+export const LEASE_SELECTIONS = ["review", "untouched-lead"] as const;
+type Selection = typeof LEASE_SELECTIONS[number];
+
+function parseSelection(value: unknown): Selection | undefined {
+  if (value === undefined) return undefined;
+  const selection = LEASE_SELECTIONS.find((s) => s === value);
+  if (!selection) throw new ApiError("invalid-input", "selection must be review or untouched-lead");
+  return selection;
+}
+
+function matchesSelection(ctx: Ctx, task: TaskRow, selection: Selection): boolean {
+  if (selection === "review") return isReviewKind(ctx, task.kind);
+  if (task.kind !== "lead-research" || task.flagged) return false;
+  // A release can mean the answer was already public. Require no lease history,
+  // which also excludes every linked submission, even before its PR is imported.
+  return !get(ctx.db, "SELECT 1 FROM leases WHERE task = ? LIMIT 1", task.id)
+    && answerOf(ctx, task) === null; // imported records can name a task directly
+}
+
+export function issueLease(ctx: Ctx, p: PersonRow, t: TaskRow, agent: AgentDeclaration, requestId: string, selection?: Selection): LeaseRow {
   return tx(ctx.db, () => {
     const fresh = taskRow(ctx, t.id) as TaskRow;
     const now = ctx.now();
     if (liveState(ctx, fresh) !== "open" || fresh.available_at > iso(now)) throw new ApiError("task-not-open", liveState(ctx, fresh));
+    // A different holder can take the first of several slots after ranking.
+    if (selection && !matchesSelection(ctx, fresh, selection)) throw new ApiError("task-not-open", selection);
     const slot = chooseSlot(ctx, fresh, isBadge(ctx, p.id));
     if (slot === null) throw new ApiError("slot-taken");
     const id = nextId(ctx, "LSE");
@@ -552,8 +573,12 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
   preflight(ctx, p, false);
   checkCooldown(ctx, p);
   if (isConflicted(ctx, p)) throw new ApiError("not-eligible", "conflict");
-  const { eligible, reasons } = rankCandidates(ctx, p, capabilityOf(p, body.profile), declaredFamilies(agent));
+  const selection = parseSelection(body.selection);
+  // Apply the preference after ranking so review debt still sees all eligible reviews.
+  const { eligible: ranked, reasons } = rankCandidates(ctx, p, capabilityOf(p, body.profile), declaredFamilies(agent));
+  const eligible = selection ? ranked.filter((c) => matchesSelection(ctx, c.t, selection)) : ranked;
   if (!eligible.length) {
+    if (selection) throw new ApiError("no-work", selection);
     const top = [...reasons].sort((a, b) => b[1] - a[1])[0];
     throw new ApiError("no-work", top ? `no eligible task (most common exclusion: ${top[0]})` : undefined);
   }
@@ -565,7 +590,7 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
   const order = [top[pickIdx] as Candidate, ...eligible.filter((c) => c !== top[pickIdx])];
   for (const c of order) {
     try {
-      const lease = issueLease(ctx, p, c.t, agent, requestId);
+      const lease = issueLease(ctx, p, c.t, agent, requestId, selection);
       return workPacket(ctx, lease);
     } catch (e) {
       if (e instanceof ApiError && (e.category === "slot-taken" || e.category === "task-not-open")) continue;
@@ -577,6 +602,8 @@ export function nextTask(ctx: Ctx, person: number, body: Record<string, unknown>
 
 export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown>, requestId: string): Record<string, unknown> {
   const agent = parseAgent(body.agent);
+  const selection = parseSelection(body.selection);
+  if (selection === "review") throw new ApiError("not-eligible", "review-tasks-are-assigned-only");
   // protocol.txt 5.3 names the field "task_id"; "task" is the original name. Both are accepted.
   const taskId = body.task ?? body.task_id;
   if (typeof taskId !== "string") throw new ApiError("invalid-input", "task");
@@ -597,7 +624,7 @@ export function claimTask(ctx: Ctx, person: number, body: Record<string, unknown
   const st = liveState(ctx, t);
   if (st === "full") throw new ApiError("slot-taken");
   if (st !== "open") throw new ApiError("task-not-open", st);
-  return workPacket(ctx, issueLease(ctx, p, t, agent, requestId));
+  return workPacket(ctx, issueLease(ctx, p, t, agent, requestId, selection));
 }
 
 // ---- work packet (REQ-572: every user-written string enveloped with one per-response boundary) --------------

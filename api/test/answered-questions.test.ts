@@ -11,7 +11,7 @@ import type { FindingBundle, GraveyardFrontMatter, Policy, RecordFile, RepoConte
 import { allAudit } from "../src/audit.ts";
 import { makeCtx } from "../src/context.ts";
 import { get, openDb } from "../src/db.ts";
-import { isDirected } from "../src/leases.ts";
+import { claimTask, isDirected } from "../src/leases.ts";
 import { reassign } from "../src/ops.ts";
 import { rebuildFromAudit } from "../src/snapshot.ts";
 import { ANSWERED_RETIRED, ANSWER_REVERTED, answerOf, hasPendingAnswer, importRepo, liveState, taskRow, type TaskRow } from "../src/tasks.ts";
@@ -46,9 +46,9 @@ async function contributor(env: TestEnv, id: number): Promise<string> {
 }
 
 const j = async (r: Response) => (await r.json()) as any;
-const nextTask = async (env: TestEnv, t: string) => {
+const nextTask = async (env: TestEnv, t: string, selection?: unknown) => {
   env.clock.advance(11_000);
-  return j(await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT } }));
+  return j(await env.req("POST", "/api/v1/leases/next", { token: t, body: { agent: AGENT, selection } }));
 };
 const claim = async (env: TestEnv, t: string, task: string): Promise<string> => {
   const r = await j(await env.req("POST", "/api/v1/leases/claim", { token: t, body: { agent: AGENT, task } }));
@@ -90,6 +90,66 @@ const policyWith = (dispatch: Record<string, unknown>): Policy => {
   Object.assign(p.dispatch, dispatch);
   return p;
 };
+
+describe("untouched-lead selection", () => {
+  it("skips open slots after a release, a pending submission or an active claim by another person", async () => {
+    const env = makeEnv();
+    emptyQueue(env);
+    for (const id of ["TASK-009761", "TASK-009762", "TASK-009763"]) task(env, { id });
+    const a = await contributor(env, 9_400_061);
+    const b = await contributor(env, 9_400_062);
+    await release(env, a, await claim(env, a, "TASK-009761"), "already-reported");
+    const lease = await claim(env, a, "TASK-009762");
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 962, author: 9_400_061, lease })).status).toBe(200);
+    expect((await env.req("POST", `/api/v1/leases/${lease}/submissions`, { token: a, body: { pr: 962, claim: "c", evidence: "e" } })).status).toBe(200);
+    expect(leaseState(env, lease)).toBe("fulfilled");
+    await claim(env, a, "TASK-009763");
+    expect(await nextTask(env, b, "untouched-lead")).toMatchObject({ error: "no-work" });
+    const body = { agent: AGENT, task: "TASK-009763", selection: "untouched-lead" };
+    expect(await j(await env.req("POST", "/api/v1/leases/claim", { token: b, body }))).toMatchObject({ error: "task-not-open" });
+    expect(await claim(env, b, "TASK-009763")).toMatch(/^LSE-/); // ordinary claims still allow another slot
+  });
+
+  it("skips a flagged task and a directly cited answer with no lease, without falling back to reviews", async () => {
+    const env = makeEnv({ policy: policyWith({ answered_retire_after: 2 }) });
+    emptyQueue(env);
+    task(env, { id: "TASK-009771" });
+    task(env, { id: "TASK-009772" });
+    onMain(env, env.ctx.repo as RepoContent, [grv(971, "TASK-009771")]);
+    expect(liveState(env.ctx, row(env, "TASK-009771"))).toBe("open");
+    env.ctx.db.prepare("UPDATE tasks SET flagged = 1 WHERE id = 'TASK-009772'").run();
+    task(env, { id: "TASK-009773", kind: "finding-review" });
+    const t = await contributor(env, 9_400_071);
+    expect(await nextTask(env, t, "untouched-lead")).toMatchObject({ error: "no-work" });
+  });
+
+  it("rechecks at issuance when someone takes the first of several slots after ranking", async () => {
+    let onDraw: (() => void) | undefined;
+    const env = makeEnv({ random: () => { onDraw?.(); return 0; } });
+    emptyQueue(env);
+    task(env, { id: "TASK-009781", priority: 90 });
+    task(env, { id: "TASK-009782", priority: 80 });
+    await contributor(env, 9_400_081);
+    const t = await contributor(env, 9_400_082);
+    onDraw = () => {
+      onDraw = undefined;
+      claimTask(env.ctx, 9_400_081, { agent: AGENT, task: "TASK-009781" }, "concurrent-claim");
+    };
+    expect((await nextTask(env, t, "untouched-lead")).task.id).toBe("TASK-009782");
+  });
+
+  it("rejects malformed selection without spending the first slot", async () => {
+    const env = makeEnv();
+    emptyQueue(env);
+    task(env, { id: "TASK-009791" });
+    const token = await contributor(env, 9_400_091);
+    expect(await nextTask(env, token, null)).toMatchObject({ error: "invalid-input" });
+    const body = { agent: AGENT, task_id: "TASK-009791", selection: "typo" };
+    expect(await j(await env.req("POST", "/api/v1/leases/claim", { token, body }))).toMatchObject({ error: "invalid-input" });
+    body.selection = "untouched-lead";
+    expect(await j(await env.req("POST", "/api/v1/leases/claim", { token, body }))).toMatchObject({ lease: { slot: 1 } });
+  });
+});
 
 describe("the repository policy (dispatch-4)", () => {
   it("retires answered questions on merge and does not re-offer after already-reported, premise-doubtful or out-of-scope", () => {
