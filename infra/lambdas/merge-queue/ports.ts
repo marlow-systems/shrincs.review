@@ -24,6 +24,8 @@ export interface PullDetail extends PullSummary {
 
 /** One open PR as the scan's listing sees it. Only used to leave PRs out; consider() decides (ADR 5034). */
 export interface OpenPull extends PullSummary {
+  /** Last PR update; a missing head gate is retried only after a grace period. */
+  updated_at?: string;
   /** null while GitHub is still computing mergeability. */
   mergeable: boolean | null;
   queued: boolean;
@@ -33,7 +35,7 @@ export interface OpenPull extends PullSummary {
    * Every check run named `gateCheckName` on the head commit, from any App. Undefined when the listing could not
    * read all of them (more than it pages, or the token may not read checks through GraphQL).
    */
-  gateRuns?: { status: string; conclusion: string | null; completed_at?: string | null }[];
+  gateRuns?: { status: string; conclusion: string | null; completed_at?: string | null; app_slug?: string | null }[];
 }
 
 /** One removal from the merge queue: when, and GitHub's reason (`failed_checks`, `manual`, ...) when it gives one. */
@@ -113,4 +115,6 @@ export interface MergeQueueDeps {
    * It must not throw for a group that is gone; hygiene decides from GitHub.
    */
   requestGroupGate?(group: QueueGroup): Promise<void>;
+  /** Ask hygiene to evaluate a PR again. Hygiene re-reads its current head before publishing. */
+  requestPrGate?(number: number): Promise<void>;
 }

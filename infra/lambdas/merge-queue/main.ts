@@ -43,19 +43,20 @@ const summary = (p: RawPull): PullSummary => ({
 });
 
 interface OpenPullNode {
-  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string;
+  number: number; id: string; isDraft: boolean; baseRefName: string; headRefName: string; headRefOid: string; mergeable: string; updatedAt: string;
   labels: { nodes: { name: string }[] } | null;
   mergeQueueEntry: { state: string } | null;
   timelineItems: { nodes: { createdAt: string; reason?: string | null }[] };
   commits?: { nodes: { commit: { oid: string; checkSuites: {
     pageInfo: { hasNextPage: boolean };
-    nodes: { checkRuns: { pageInfo: { hasNextPage: boolean }; nodes: { status: string; conclusion: string | null; completedAt: string | null }[] } | null }[];
+    nodes: { app: { slug: string } | null; checkRuns: { pageInfo: { hasNextPage: boolean }; nodes: { status: string; conclusion: string | null; completedAt: string | null }[] } | null }[];
   } | null } }[] };
 }
 
 // The gate's runs on the head commit, whichever App posted them: the scan only uses them to leave out PRs with
 // no passing run at all. Which App, which run is newest and whose `external_id` it carries is read over REST.
 const GATE_RUNS = `commits(last: 1) { nodes { commit { oid checkSuites(first: 10) { pageInfo { hasNextPage } nodes {
+  app { slug }
   checkRuns(first: 10, filterBy: {checkName: $gate}) { pageInfo { hasNextPage } nodes { status conclusion completedAt } }
 } } } } }`;
 export const openPullsQuery = (gate: boolean) => `query($owner: String!, $name: String!, $base: String!, ${gate ? "$gate: String!, " : ""}$first: Int!, $after: String) {
@@ -63,7 +64,7 @@ export const openPullsQuery = (gate: boolean) => `query($owner: String!, $name: 
     pullRequests(states: OPEN, baseRefName: $base, first: $first, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number id isDraft baseRefName headRefName headRefOid mergeable
+        number id isDraft baseRefName headRefName headRefOid mergeable updatedAt
         labels(first: 50) { nodes { name } }
         mergeQueueEntry { state }
         timelineItems(last: 2, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) { nodes { ... on RemovedFromMergeQueueEvent { createdAt reason } } }
@@ -100,7 +101,7 @@ interface QueueGroupNode {
 function gateRuns(n: OpenPullNode): OpenPull["gateRuns"] {
   const suites = n.commits?.nodes[0]?.commit.oid === n.headRefOid ? n.commits.nodes[0].commit.checkSuites : undefined;
   if (!suites || suites.pageInfo.hasNextPage || suites.nodes.some((s) => !s.checkRuns || s.checkRuns.pageInfo.hasNextPage)) return undefined;
-  return suites.nodes.flatMap((s) => s.checkRuns!.nodes.map((r) => ({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null, completed_at: r.completedAt })));
+  return suites.nodes.flatMap((s) => s.checkRuns!.nodes.map((r) => ({ status: r.status.toLowerCase(), conclusion: r.conclusion?.toLowerCase() ?? null, completed_at: r.completedAt, app_slug: s.app?.slug ?? null })));
 }
 
 /** MergeQueueGithubPort over the shared GitHubClient. */
@@ -123,7 +124,7 @@ export function githubPort(gh: GitHubClient, repo: string, warn: (msg: string, d
       const { pageInfo, nodes } = page.repository.pullRequests;
       return {
         pulls: nodes.map((n) => ({
-          number: n.number, node_id: n.id, draft: n.isDraft, head: { sha: n.headRefOid, ref: n.headRefName }, base: { ref: n.baseRefName },
+          number: n.number, node_id: n.id, draft: n.isDraft, head: { sha: n.headRefOid, ref: n.headRefName }, base: { ref: n.baseRefName }, updated_at: n.updatedAt,
           labels: (n.labels?.nodes ?? []).map((l) => ({ name: l.name })),
           mergeable: n.mergeable === "MERGEABLE" ? true : n.mergeable === "CONFLICTING" ? false : null,
           queued: !!n.mergeQueueEntry, removed: n.timelineItems.nodes.map((e) => ({ at: e.createdAt, reason: e.reason ?? null })), gateRuns: gateRuns(n),
@@ -191,6 +192,14 @@ export function groupGateEvent(g: QueueGroup, baseRef: string, repo: string): No
   };
 }
 
+/** A synthetic wakeup, not a verdict: hygiene reads the live PR and evaluates its current head. */
+export function prGateEvent(number: number, repo: string): NormalizedEvent {
+  return {
+    kind: "pull_request.edited", delivery: `merge-queue-pr-gate-${number}-${Date.now()}`, repo, sender: { id: null, login: null },
+    pr: { number, head_sha: "", base_ref: "", head_ref: "", head_repo: null, title: "", author_id: 0, author_login: "", state: "open", merged: false, merge_commit_sha: null },
+  };
+}
+
 export interface MergeQueuePorts {
   invoker: FunctionInvoker;
   tokens?: TokenSource;
@@ -207,6 +216,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
   // Gate backstop (ADR 5034): only when the deployment names the hygiene function and lets this role invoke it.
   const hygiene = env.HYGIENE_FUNCTION_NAME;
   const requestGroupGate = hygiene ? (g: QueueGroup) => ports.invoker.invokeAsync(hygiene, groupGateEvent(g, config.baseRef, e.CONTENT_REPO)) : undefined;
+  const requestPrGate = hygiene ? (number: number) => ports.invoker.invokeAsync(hygiene, prGateEvent(number, e.CONTENT_REPO)) : undefined;
   return async (event: MergeQueueEvent) => {
     const failedOrForeignGate = event?.kind === "check_run.completed" &&
       (event.check?.conclusion !== "success" || event.check.app_slug !== config.gateAppSlug);
@@ -225,7 +235,7 @@ export function makeMergeQueueHandler(env: Record<string, string | undefined>, p
     // Fail closed: without a readable platform list every path counts as platform, so nothing is enqueued.
     const globs = Array.isArray(platform) && platform.every((g) => typeof g === "string") ? (platform as string[]) : ["**"];
     const policy = { paths: { platform: globs } } as unknown as Policy;
-    const r = await new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate }).run(event ?? {});
+    const r = await new MergeQueue({ config, github: githubPort(gh, e.CONTENT_REPO, (m, d) => log.warn(m, d)), isPlatformPath: (p) => isPlatformPath(p, policy), log: (m, d) => log.info(m, d), sleep: ports.sleep, requestGroupGate, requestPrGate }).run(event ?? {});
     log.info("merge-queue.done", { enqueued: r.enqueued, skipped: r.skipped, calls: r.calls, truncated: r.truncated, github_calls: gh.used });
     return r;
   };

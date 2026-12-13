@@ -26,6 +26,8 @@ export const QUEUE_RETRY_COOLDOWN_MS = 15 * 60_000;
 // when a rebuild has it busiest.
 export const GATE_BACKSTOP_ENTRIES = 3;
 export const GATE_BACKSTOP_GRACE_MS = 3 * 60_000;
+/** Limit PR-head recovery to avoid amplifying a hygiene outage. */
+export const PR_GATE_BACKSTOP_MAX = 5;
 // GitHub computes `mergeable` in the background after the first read (and again whenever the base moves). Wait
 // once per run, then look a second time at the PRs that read as unknown.
 export const MERGEABLE_WAIT_MS = 2_000;
@@ -50,6 +52,7 @@ export interface MergeQueueResult {
   base_missing?: true;
   /** PRs whose merge group had no gate run and for which the scan asked hygiene again (ADR 5034 backstop). */
   gate_requested?: number[];
+  pr_gate_requested?: number[];
 }
 
 export interface MergeQueueEvent {
@@ -161,6 +164,7 @@ export class MergeQueue {
       open.push(...page.pulls);
       if (!(after = page.next)) break;
     }
+    await this.recoverPrGates(open, time, res);
     const candidates = open.filter((p) => {
       const why = this.screen(p);
       if (why) res.skipped[p.number] = why;
@@ -172,6 +176,36 @@ export class MergeQueue {
     const start = (turn * (candidates.length > window ? window : 1)) % candidates.length;
     yield* candidates.slice(start);
     yield* candidates.slice(0, start);
+  }
+
+  /** Recover a lost invocation or an API-stalled lease check using the existing open-PR listing. */
+  private async recoverPrGates(open: OpenPull[], time: string | undefined, res: MergeQueueResult): Promise<void> {
+    const request = this.d.requestPrGate;
+    if (!request) return;
+    const now = time ? Date.parse(time) : Date.now();
+    if (!Number.isFinite(now)) return;
+    const recoverable = open.filter(p => {
+      if (!p.gateRuns || !p.updated_at || now - Date.parse(p.updated_at) < GATE_BACKSTOP_GRACE_MS) return false;
+      const botRuns = p.gateRuns.filter(r => r.app_slug === this.d.config.gateAppSlug);
+      if (!botRuns.length) return true;
+      // A gate that ran while the Task API was unreachable holds the PR until another event asks hygiene to
+      // evaluate it. Hygiene marks that transient result with this label. Do not replay a pending or green gate.
+      return p.labels.some(l => l.name === "hygiene:lease-unverified") &&
+        botRuns.every(r => r.status === "completed" && r.conclusion !== "success");
+    });
+    if (!recoverable.length) return;
+    // Rotate the bounded retry window so a persistent failure cannot starve later PRs.
+    const turn = Math.floor(now / SCAN_INTERVAL_MS);
+    const start = (turn * PR_GATE_BACKSTOP_MAX) % recoverable.length;
+    for (let i = 0; i < Math.min(PR_GATE_BACKSTOP_MAX, recoverable.length); i++) {
+      const p = recoverable[(start + i) % recoverable.length]!;
+      try {
+        await request(p.number);
+        (res.pr_gate_requested ??= []).push(p.number);
+      } catch (e) {
+        this.d.log("merge-queue.pr-gate-request-failed", { pr: p.number, error: e instanceof Error ? e.message.slice(0, 200) : String(e) });
+      }
+    }
   }
 
   // The required check, from the pinned App, on this exact head SHA; the newest run decides.

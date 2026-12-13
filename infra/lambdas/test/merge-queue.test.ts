@@ -3,14 +3,15 @@ import { describe, expect, it, vi } from "vitest";
 import { BudgetExhaustedError } from "../lib/github.ts";
 import { isPlatformPath } from "../../../checker/src/pr.ts";
 import { loadPolicy } from "../../../checker/src/policy.ts";
-import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, MERGEABLE_WAIT_MS, MergeQueue, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
-import { REQUIRED_ENV, configFromEnv, groupGateEvent } from "../merge-queue/main.ts";
+import { CALLS_TO_ENQUEUE, CALLS_TO_UNKNOWN, GATE_BACKSTOP_ENTRIES, GATE_BACKSTOP_GRACE_MS, MERGEABLE_WAIT_MS, MergeQueue, PR_GATE_BACKSTOP_MAX, QUEUE_RETRY_COOLDOWN_MS, SCAN_INTERVAL_MS, failedChecks, makeHandler, pendingChecks, removalHold, touchesPlatform } from "../merge-queue/handler.ts";
+import { REQUIRED_ENV, configFromEnv, groupGateEvent, prGateEvent } from "../merge-queue/main.ts";
 import type { CheckRun, MergeQueueDeps, PullDetail, QueueGroup } from "../merge-queue/ports.ts";
 
 const policy = loadPolicy(new URL("../../..", import.meta.url).pathname);
 const sha = (n: number) => String(n).padStart(40, "0");
 
 interface FakePr extends PullDetail {
+  updated_at?: string;
   files: (string | { filename: string; previous_filename: string })[];
   checks: CheckRun[];
   queued?: boolean;
@@ -41,9 +42,9 @@ function setup(prs: FakePr[], over: Partial<MergeQueueDeps["config"]> = {}) {
         const from = Number(after ?? 0);
         calls.pages.push(from / first + 1);
         const pulls = prs.slice(from, from + first).map((p) => ({
-          number: p.number, node_id: p.node_id, draft: p.draft, head: p.head, base: p.base, labels: p.labels, mergeable: p.mergeable, queued: !!p.queued, removed: removals(p),
+          number: p.number, node_id: p.node_id, draft: p.draft, head: p.head, base: p.base, labels: p.labels, mergeable: p.mergeable, queued: !!p.queued, removed: removals(p), updated_at: p.updated_at,
           // As GitHub's listing gives them: every run of that name on the head commit, whichever App posted it.
-          gateRuns: listing.gate ? prs.flatMap((o) => o.checks).filter((c) => c.head_sha === p.head.sha).map((c) => ({ status: c.status, conclusion: c.conclusion, completed_at: c.completed_at })) : undefined,
+          gateRuns: listing.gate ? prs.flatMap((o) => o.checks).filter((c) => c.head_sha === p.head.sha).map((c) => ({ status: c.status, conclusion: c.conclusion, completed_at: c.completed_at, app_slug: c.app?.slug })) : undefined,
         }));
         return { pulls, next: from + first < prs.length ? String(from + first) : undefined };
       },
@@ -625,6 +626,79 @@ describe("merge-queue", () => {
     } finally {
       clock.mockRestore();
     }
+  });
+
+  describe("PR head gate backstop", () => {
+    const NOW = "2026-12-13T04:45:00Z";
+    it("asks hygiene only for stale heads with no gate, using no extra GitHub reads", async () => {
+      const old = "2026-12-13T04:40:00Z";
+      const recent = "2026-12-13T04:44:00Z";
+      const foreign = pr(5, { updated_at: old, checks: [{ id: 99, name: "shrincs-gate", head_sha: sha(5), status: "completed", conclusion: "success", app: { slug: "other-app" } }] });
+      const s = setup([
+        pr(1, { checks: [], updated_at: old }),
+        pr(2, { checks: [], updated_at: recent }),
+        pr(3, { updated_at: old }),
+        pr(4, { checks: [], updated_at: old }),
+        foreign,
+      ]);
+      const asked: number[] = [];
+      s.deps.requestPrGate = async n => void asked.push(n);
+      const before = await setup([
+        pr(1, { checks: [], updated_at: old }), pr(2, { checks: [], updated_at: recent }),
+        pr(3, { updated_at: old }), pr(4, { checks: [], updated_at: old }),
+        foreign,
+      ]).mq.run({ source: "aws.events", time: NOW });
+      const result = await s.mq.run({ source: "aws.events", time: NOW });
+      expect(asked.sort()).toEqual([1, 4, 5]);
+      expect(result.pr_gate_requested?.sort()).toEqual([1, 4, 5]);
+      expect(result.calls).toBe(before.calls);
+      expect((await s.mq.run({ kind: "pull_request.edited", pr: { number: 1 } })).pr_gate_requested).toBeUndefined();
+
+      const unreadable = setup([pr(6, { checks: [], updated_at: old })]);
+      unreadable.listing.gate = false;
+      const calls: number[] = [];
+      unreadable.deps.requestPrGate = async n => void calls.push(n);
+      await unreadable.mq.run({ source: "aws.events", time: NOW });
+      expect(calls).toEqual([]);
+    });
+
+    it("rotates a bounded retry window across missing heads and tolerates invocation errors", async () => {
+      const prs = Array.from({ length: 12 }, (_, i) => pr(i + 1, { checks: [], updated_at: "2026-12-13T04:00:00Z" }));
+      const s = setup(prs);
+      const asked: number[] = [];
+      s.deps.requestPrGate = async n => { asked.push(n); if (n === 1) throw new Error("unavailable"); };
+      const a = await s.mq.run({ source: "aws.events", time: NOW });
+      const b = await s.mq.run({ source: "aws.events", time: "2026-12-13T04:50:00Z" });
+      const c = await s.mq.run({ source: "aws.events", time: "2026-12-13T04:55:00Z" });
+      expect([a, b, c].every(r => (r.pr_gate_requested?.length ?? 0) <= PR_GATE_BACKSTOP_MAX)).toBe(true);
+      expect(new Set(asked).size).toBe(12);
+    });
+
+    it("rechecks only stale lease-unverified failures, not other failed or pending gates", async () => {
+      const old = "2026-12-13T04:40:00Z";
+      const recent = "2026-12-13T04:44:00Z";
+      const failed = (n: number) => ({ id: 100 + n, name: "shrincs-gate", head_sha: sha(n), status: "completed", conclusion: "failure", app: { slug: "shrincs-review-bot" } });
+      const pending = { ...failed(3), status: "in_progress", conclusion: null };
+      const green = { ...failed(4), conclusion: "success" };
+      const held = [{ name: "hygiene:lease-unverified" }];
+      const s = setup([
+        pr(1, { checks: [failed(1)], labels: held, updated_at: old }),
+        pr(2, { checks: [failed(2)], updated_at: old }),
+        pr(3, { checks: [pending], labels: held, updated_at: old }),
+        pr(4, { checks: [green], labels: held, updated_at: old }),
+        pr(5, { checks: [failed(5)], labels: held, updated_at: recent }),
+      ]);
+      const asked: number[] = [];
+      s.deps.requestPrGate = async n => void asked.push(n);
+      const result = await s.mq.run({ source: "aws.events", time: NOW });
+      expect(asked).toEqual([1]);
+      expect(result.pr_gate_requested).toEqual([1]);
+    });
+
+    it("synthetic wakeup carries only a PR number; hygiene must read the live head", () => {
+      const ev = prGateEvent(17, "shrincsnet/shrincs.review");
+      expect(ev).toMatchObject({ kind: "pull_request.edited", repo: "shrincsnet/shrincs.review", pr: { number: 17, state: "open", head_sha: "" } });
+    });
   });
 
   describe("gate backstop for merge groups", () => {
