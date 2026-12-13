@@ -101,7 +101,7 @@ export function makeHygieneHandler(cfg: HygieneConfig, ports: HygienePorts) {
           reconcileQueueEligibility: checkpoint ? (pr, revoke) => reconcileQueueEligibility(gh, pr, checkpoint, revoke) : undefined,
           github: makeGithubPort(gh, trees, trusted, event),
           api: makeTaskApiPort(api, gh, people, trusted, event, ports.sleep),
-          validateTree: (pr, paths, groupSha) => validateMergeTree(gh, trees, trusted, pr, paths, { groupSha, sleep: ports.sleep }),
+          validateTree: (pr, paths, groupSha, finder) => validateMergeTree(gh, trees, trusted, pr, paths, { groupSha, finder, sleep: ports.sleep }),
           repoUrl: `https://github.com/${cfg.CONTENT_REPO}`,
         };
       };

@@ -125,7 +125,9 @@ describe("deletions (REQ-1105) and uniqueness", () => {
   it("high claims by a T1 finder need operator review (OQ-15)", () => {
     const f = findingData("FND-000001", { claimed_severity: "high", agent: { tool: "t", model: "m", autonomy: "autopilot", operator_reviewed: false, protocol_version: "0.1.0" } });
     const repo = emptyRepo({ pins: [pinRec()], nodes: [spcRec("root")], findings: [bundle(f)] });
-    expect(validateContent(repo, policy).map((i) => i.rule)).toContain("finding.operator-review");
+    expect(validateContent(repo, policy).map((i) => i.rule)).toContain("finding.operator-review-unverified");
+    expect(validateContent(repo, policy, { finderTiers: new Map([[1, "T1" as const]]) }).map((i) => i.rule)).toContain("finding.operator-review");
+    expect(validateContent(repo, policy, { finderTiers: new Map([[1, "T2" as const]]) }).map((i) => i.rule)).not.toContain("finding.operator-review");
     const t2 = { ...repo, governance: { ...repo.governance, exceptions: [{ id: 1, login: "a", tier: "T2" as const, reason: "r", issue: 1, granted_by: "m", granted_at: "2026-12-01", expires: "2999-01-01" }] } };
     expect(validateContent(t2, policy).map((i) => i.rule)).not.toContain("finding.operator-review");
   });

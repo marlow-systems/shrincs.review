@@ -89,7 +89,7 @@ export interface HygieneDeps {
    * `validate` on the merged tree, restricted to changed paths (plus tree-wide follow-up rules). The merged tree is
    * `mergeGroupSha` for a merge group, else the PR's current test merge; it throws while GitHub has none yet.
    */
-  validateTree(pr: PrDetails, paths: string[], mergeGroupSha?: string): Promise<Issue[]>;
+  validateTree(pr: PrDetails, paths: string[], mergeGroupSha?: string, finder?: { id: number; tier: Tier }): Promise<Issue[]>;
   repoUrl: string; // https://github.com/<CONTENT_REPO>, from configuration (ADR 0001)
   /** Clock for the re-evaluation deadline (tests); defaults to Date.now. */
   nowMs?: () => number;
@@ -225,7 +225,7 @@ export async function evaluatePr(deps: HygieneDeps, event: "pull_request" | "mer
   }
   // After the contents: a review PR may name its lease only in the review record it adds.
   const lease = await verify(deps, pr, contents);
-  const treeIssues = await deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha);
+  const treeIssues = await deps.validateTree(pr, changed.map((f) => f.path), mergeGroupSha, { id: pr.author_id, tier: author.tier });
   const body = pr.body ?? "";
   const decision = evaluateGate({
     event,

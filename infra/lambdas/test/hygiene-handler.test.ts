@@ -90,6 +90,15 @@ describe("authorChecks: what the Task API records for the attention list (protoc
 });
 
 describe("hygiene handler", () => {
+  it("validates OQ-15 with the live finder tier and falls back to T1 when the API is unavailable", async () => {
+    const seen: unknown[] = [];
+    for (const person of [async () => ({ tier: "T2" as const, open_prs: 1 }), async () => { throw new Error("API unavailable"); }]) {
+      const { deps } = fake({ api: { person } });
+      deps.validateTree = async (_pr, _paths, _groupSha, finder) => { seen.push(finder); return []; };
+      await handleHygiene(ev(), deps);
+    }
+    expect(seen).toEqual([{ id: 42, tier: "T2" }, { id: 42, tier: "T1" }]);
+  });
   it.each(["queue-tip", "lookup-error"])("keeps PR labels, intake and closure without publishing a check: %s", async (mode) => {
     const head = "a".repeat(40); // The current PR head differs from the webhook SHA.
     const error = new Error("Queue tip lookup failed");

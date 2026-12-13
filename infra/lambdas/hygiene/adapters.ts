@@ -145,12 +145,12 @@ function isBinary(abs: string): boolean {
 const STATUS: Record<string, PrFile["status"]> = { added: "added", removed: "removed", modified: "modified", renamed: "renamed", changed: "modified", copied: "added" };
 
 /** `validate` on the tree at `sha` with the TRUSTED policy and roster; issues restricted to changed paths. */
-export async function validateHeadTree(trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[]): Promise<Issue[]> {
+export async function validateHeadTree(trees: HeadTrees, trusted: TrustedConfig, sha: string, paths: string[], finder?: { id: number; tier: Tier }): Promise<Issue[]> {
   const root = await trees.root(sha);
   const issues: Issue[] = [];
   const repo = loadRepo(root, issues);
   repo.governance = trusted.governance;
-  issues.push(...validateContent(repo, trusted.policy));
+  issues.push(...validateContent(repo, trusted.policy, { finderTiers: finder ? new Map([[finder.id, finder.tier]]) : undefined }));
   return keepTreeIssues(issues, paths);
 }
 
@@ -208,12 +208,12 @@ export async function resolveMergeResult(gh: GitHubClient, number: number, headS
  */
 export async function validateMergeTree(
   gh: GitHubClient, trees: HeadTrees, trusted: TrustedConfig, pr: { number: number; head_sha: string }, paths: string[],
-  o: MergeResultOptions & { groupSha?: string } = {},
+  o: MergeResultOptions & { groupSha?: string; finder?: { id: number; tier: Tier } } = {},
 ): Promise<Issue[]> {
-  if (o.groupSha) return validateHeadTree(trees, trusted, o.groupSha, paths);
+  if (o.groupSha) return validateHeadTree(trees, trusted, o.groupSha, paths, o.finder);
   const merge = await resolveMergeResult(gh, pr.number, pr.head_sha, o);
-  if (merge.state === "merged") return validateHeadTree(trees, trusted, merge.sha, paths);
-  const issues = await validateHeadTree(trees, trusted, pr.head_sha, paths);
+  if (merge.state === "merged") return validateHeadTree(trees, trusted, merge.sha, paths, o.finder);
+  const issues = await validateHeadTree(trees, trusted, pr.head_sha, paths, o.finder);
   if (merge.state === "conflict") issues.push(err("merge", "tree.merge-conflict", "the PR conflicts with its base, so the merged tree cannot be validated; update the branch"));
   return issues;
 }

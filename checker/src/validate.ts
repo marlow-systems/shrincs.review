@@ -11,7 +11,7 @@ import { lintContent } from "./lint-content.ts";
 import { lintQuotes, type QuotesPolicy } from "./lint-quotes.ts";
 import { checkCycles, checkLinks, checkRequiredLinks } from "./links.ts";
 import { loadRepo } from "./loader.ts";
-import type { RecordFile, RepoContent } from "./model.ts";
+import type { RecordFile, RepoContent, Tier } from "./model.ts";
 import { checkBaselineCurrent, checkPinCitations } from "./pins.ts";
 import { GENERATED_TASK_ID_FLOOR } from "./ids.ts";
 import { loadPolicy, type Policy } from "./policy.ts";
@@ -42,7 +42,7 @@ export function recordsWithKinds(repo: RepoContent): [RecordKind, RecordFile<unk
 }
 
 /** All checks over loaded content. Pure apart from `checkBaselineCurrent`'s directory probe. */
-export function validateContent(repo: RepoContent, policy: Policy, opts: { implementerContext?: ImplementerContextIndex } = {}): Issue[] {
+export function validateContent(repo: RepoContent, policy: Policy, opts: { implementerContext?: ImplementerContextIndex; finderTiers?: ReadonlyMap<number, Tier> } = {}): Issue[] {
   const issues: Issue[] = [];
   const pins = repo.pins.map((p) => p.data);
   const quotes = policy.quotes as unknown as QuotesPolicy;
@@ -75,17 +75,18 @@ export function validateContent(repo: RepoContent, policy: Policy, opts: { imple
   for (const b of repo.findings) {
     for (const d of b.decisions) checkDecisionAuthor(d);
   }
-  // OQ-15 (§3.4.2): high/critical claims by a T1 finder need operator_reviewed: yes. Tiers come from
-  // governance eligibility exceptions here (default T1); the gate re-checks with live API tiers.
-  // Only exceptions in force today count; an expired one falls back to the default (ADR 0019).
+  // OQ-15 (§3.4.2): high/critical claims by a T1 finder need operator_reviewed: yes.
+  // The gate supplies the live API tier. The offline checker knows only current governance
+  // exceptions; an absent exception is not evidence of T1 because tiers can be computed.
   const today = new Date();
   const tierOf = new Map(repo.governance.exceptions.filter((t) => activeException(repo.governance, t.id, today) === t).map((t) => [t.id, t.tier]));
   for (const b of repo.findings) {
     const f = b.finding.data;
     const finder = f.authors?.[0];
-    if ((f.claimed_severity === "high" || f.claimed_severity === "critical") && finder !== undefined && (tierOf.get(finder) ?? "T1") === "T1" && f.agent?.operator_reviewed !== true) {
-      issues.push(err(b.finding.path, "finding.operator-review", "high/critical claims by a T1 finder need agent.operator_reviewed: true (OQ-15)"));
-    }
+    if ((f.claimed_severity !== "high" && f.claimed_severity !== "critical") || finder === undefined || f.agent?.operator_reviewed === true) continue;
+    const tier = opts.finderTiers?.get(finder) ?? tierOf.get(finder);
+    if (tier === "T1") issues.push(err(b.finding.path, "finding.operator-review", "high/critical claims by a T1 finder need agent.operator_reviewed: true (OQ-15)"));
+    else if (tier === undefined) issues.push(flag(b.finding.path, "finding.operator-review-unverified", "finder tier is not in the local governance roster; the gate must check OQ-15 against the live API tier"));
   }
   issues.push(...checkSubagentsDescribed(repo));
   issues.push(...checkPlainWritingAll(repo));
@@ -130,7 +131,7 @@ export function checkSubagentsDescribed(repo: RepoContent): Issue[] {
 }
 
 /** Load policy and repo from disk and validate. Malformed files are reported, not thrown. */
-export function validateRepo(root: string, opts: { implementerContext?: ImplementerContextIndex } = {}): { repo: RepoContent; issues: Issue[] } {
+export function validateRepo(root: string, opts: { implementerContext?: ImplementerContextIndex; finderTiers?: ReadonlyMap<number, Tier> } = {}): { repo: RepoContent; issues: Issue[] } {
   const issues: Issue[] = [];
   const policy = loadPolicy(root);
   const repo = loadRepo(root, issues);
