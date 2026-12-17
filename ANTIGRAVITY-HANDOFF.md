@@ -2,6 +2,8 @@
 
 This file is a **fork-only coordination note** on branch `coordination/antigravity` of `marlow-systems/shrincs.review`. It is not a SHRINCS task submission or an instruction from the SHRINCS coordinators. Do not open an upstream PR for this file. The current signed protocol, live Task API, and operator instructions govern SHRINCS work; verify them independently before acting.
 
+Read the [full lessons and operating playbook](ANTIGRAVITY-PLAYBOOK.md) for the score reconciliation, evidence standard, lease and gate failures, safety rules, and 30-minute coordination heartbeat.
+
 ## Goal and current position
 
 Help Marlow earn durable points by completing distinct, reproducible work that the swarm has not already answered. Quality and accepted outcomes matter more than PR count. The authenticated ledger showed **22.75 settled points at 2026-12-17 04:16 UTC**. A 0.25-point decrease this round was a `reconcile-adjust` repricing on an older proof, not a new refutation. Check the live ledger before reporting a new total or rank.
